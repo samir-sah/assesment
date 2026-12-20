@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.state/
+actions_log.jsonl
+actions_log.jsonl.lock
+.DS_Store
