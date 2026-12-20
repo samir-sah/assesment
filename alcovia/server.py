@@ -16,6 +16,7 @@ _DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class AlcoviaHTTPServer(ThreadingHTTPServer):
+    # Let quick restarts rebind the same port without hitting TIME_WAIT errors.
     allow_reuse_address = True
 
     def __init__(self, server_address, service: AlcoviaService, *, quiet: bool = False):
@@ -85,6 +86,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ToolError as error:
             self._handle_error(error)
         except Exception:
+            # Avoid leaking stack traces or internal file paths in HTTP responses.
             self._send_json(
                 500,
                 {

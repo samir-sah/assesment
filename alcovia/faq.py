@@ -12,6 +12,8 @@ _STOP_WORDS = {
     "how", "be", "there", "if", "me", "get",
 }
 _GENERIC = {"session", "student", "coach", "mentor", "programme", "app", "progress", "policy"}
+# Simple word normalization so everyday phrasing ("missed", "paused", "program", "privacy")
+# still finds the right FAQ without pulling in fuzzy matching or guesswork.
 _FORMS = {
     "sessions": "session", "students": "student", "coaches": "coach",
     "mentors": "mentor", "workshops": "workshop", "applications": "application",
@@ -46,9 +48,12 @@ def search_faqs(records: list[dict], query: str, *, as_of: date) -> list[dict]:
     words = _words(query)
     terms = _terms(words)
     specific_terms = terms - _GENERIC
+    # A lone generic word like "session" or "policy" is too vague to answer safely.
     if not terms or len(terms) == 1 and terms <= _GENERIC:
         return []
 
+    # Group repeated questions together so we can pick the newest updated_at version
+    # (e.g. F017 over F002 for rescheduling, and F018 over F003 for refunds).
     versions = {}
     for record in records:
         question, answer, faq_id = (record.get(key) for key in ("question", "answer", "faq_id"))
@@ -67,6 +72,8 @@ def search_faqs(records: list[dict], query: str, *, as_of: date) -> list[dict]:
     for question_words, entries in versions.items():
         latest = max(updated for updated, _ in entries)
         current = [record for updated, record in entries if updated == latest]
+        # If two versions share the exact same latest date with different answers,
+        # skip the question rather than picking one arbitrarily.
         if len({record["answer"] for record in current}) != 1:
             continue
         record = min(current, key=lambda row: row["faq_id"])
@@ -74,6 +81,9 @@ def search_faqs(records: list[dict], query: str, *, as_of: date) -> list[dict]:
         shared = terms & question_terms
         if not shared:
             continue
+        # When the query includes specific words (like "reschedule" in "reschedule policy"),
+        # require them to match so generic words don't drag in unrelated FAQs. If the query
+        # is only generic words (like "mentor session"), match across those terms instead.
         if specific_terms:
             shared_specific = specific_terms & question_terms
             if not shared_specific:
@@ -84,6 +94,7 @@ def search_faqs(records: list[dict], query: str, *, as_of: date) -> list[dict]:
                 continue
         elif len(terms) > 1 and (len(shared) < 2 or len(shared) / len(terms) < 0.6):
             continue
+        # Prefer exact question matches, then highest query/question overlap, then newest date.
         rank = (
             question_words != words,
             -len(shared) / len(terms),

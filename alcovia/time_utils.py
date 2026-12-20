@@ -21,6 +21,8 @@ def parse_date(value: str, *, stored: bool = False) -> date:
         raise ValueError("Expected a date")
     if _DATE.fullmatch(value):
         return date.fromisoformat(value)
+    # Three legacy rows in progress_logs.json (L006, L023, L042) use DD/MM/YYYY.
+    # We accept that only for stored data, never for incoming API query args.
     if stored and _DAY_FIRST.fullmatch(value):
         return datetime.strptime(value, "%d/%m/%Y").date()
     raise ValueError("Invalid date")
@@ -32,13 +34,16 @@ def parse_timestamp(value: str, *, local_zone: ZoneInfo | None = None) -> dateti
     if not match:
         raise ValueError("Invalid timestamp")
     offset = match.group("offset")
+    # Reject "-00:00" (unknown offset per RFC 3339) and out-of-range offsets like +14:30.
     if offset == "-00:00" or (offset and offset[1:3] == "14" and offset[4:] != "00"):
         raise ValueError("Invalid timestamp offset")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is not None:
         return parsed
+    # Caller-provided timestamps must always specify an offset so we never guess a timezone.
     if local_zone is None:
         raise ValueError("Timestamp requires a timezone offset")
+    # Check both DST folds so ambiguous (fall-back) or skipped (spring-forward) local times fail loudly.
     candidates = {}
     for fold in (0, 1):
         candidate = parsed.replace(tzinfo=local_zone, fold=fold)
@@ -52,6 +57,8 @@ def parse_timestamp(value: str, *, local_zone: ZoneInfo | None = None) -> dateti
 
 @dataclass(frozen=True)
 class Clock:
+    """Pinned clock backed by data/meta.json so we never depend on the system clock."""
+
     now: datetime
     zone: ZoneInfo
 

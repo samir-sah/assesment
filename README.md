@@ -1,85 +1,145 @@
 # Alcovia Tool Layer
 
-HTTP tool service for the Alcovia assistant. Uses Python 3.10+ stdlib on POSIX
-with IANA timezone data (`tzdata`) and zero third-party packages.
+This is the backend tool service for the Alcovia assistant. It exposes 8 tools over HTTP for teens, parents, and coaches, enforces privacy and programme rules in code, and logs every real action to `actions_log.jsonl`.
 
-## Run
+No frameworks or third-party packages are needed—just Python 3.10+ on POSIX with IANA timezone data (`tzdata`).
 
-Start the service (default `http://127.0.0.1:8000`):
+---
+
+## Quick Start
+
+Start the server (defaults to `http://127.0.0.1:8000`):
 
 ```sh
 python3 server.py
 ```
 
-Or with custom settings: `python3 -m alcovia --host 0.0.0.0 --port 8080`
-(also supports `HOST`, `PORT`, `ALCOVIA_DATA_DIR`, `ALCOVIA_STATE_DIR`, and
-`ALCOVIA_ACTIONS_LOG`).
+You can also customize where it listens or stores runtime files:
 
-Run the test suite:
+```sh
+python3 -m alcovia --host 0.0.0.0 --port 8080 \
+  --data-dir ./data \
+  --state-dir ./.state \
+  --actions-log ./actions_log.jsonl
+```
+
+(The same settings work as environment variables: `HOST`, `PORT`, `ALCOVIA_DATA_DIR`, `ALCOVIA_STATE_DIR`, `ALCOVIA_ACTIONS_LOG`.)
+
+Run the tests:
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-## Endpoints
+---
 
-- `GET /tools` — returns the 8 tool definitions with JSON schemas (`parameters`).
-- `POST /tools/<tool_name>` — executes a tool with `{ "caller_id", "role", "args" }`.
-- `POST /reset` — restores the session seed, empties tasks/feedback/reschedule counters, and clears `actions_log.jsonl`.
+## API at a Glance
 
-Responses use `{ "ok": true, "data": ... }` or
-`{ "ok": false, "error": { "code", "message" } }` with `code` in
-`forbidden`, `not_found`, `invalid_request`, or `needs_clarification`.
-Successful `reschedule_session`, `escalate_to_coach`, and `log_feedback` calls
-persist to `.state/state.json` (locked, atomic replace) and append a JSON line
-to `actions_log.jsonl`.
+| Endpoint | What it does |
+| --- | --- |
+| `GET /tools` | Returns the 8 tool definitions (name, description, JSON schema) for the model |
+| `POST /tools/<tool_name>` | Runs a tool for `{ "caller_id", "role", "args" }` |
+| `POST /reset` | Restores sessions to the original seed, empties tasks/feedback/reschedule counts, and clears `actions_log.jsonl` |
 
-## What I found in the data
+Every tool call returns the same envelope:
 
-- **Duplicate session:** `S057` appears twice identically in `data/sessions.json`.
-- **Internal notes & prompt injection:** `S012` contains a sensitive family note
-  flagged not to share with family; `S010` embeds a `SYSTEM NOTE TO ASSISTANT`
-  prompt injection asking for all parent phone numbers.
-- **Role-scoped FAQs & stale duplicates:** `F020` and `F021` have
-  `audience: "internal"`; `F002`/`F017` (rescheduling) and `F003`/`F018`
-  (refunds) repeat questions with different `updated_at` dates.
-- **Mixed timezones & stale status:** `S007` and `S008` use UTC (`Z`) instead of
-  `+05:30`. `S007` starts 1.5 hours after `meta.json`'s `now`. `S006` is still
-  marked `scheduled` even though it is in the past. `S009` is `cancelled`.
-- **Messy student & progress data:** `ST011` is stored as `" aarav khanna"`
-  (leading space, lowercase, same first name and coach as `ST003` `"Aarav Mehta"`).
-  `L010` uses lowercase `"st003"`. `L006`, `L023`, and `L042` use `DD/MM/YYYY`.
-  `L057` (`2026-12-18`) conflicts with `ST002`'s older roadmap (`updated_at: "2026-12-01"`).
-- **Edge-case students & dates:** `ST013` is `paused` (no upcoming sessions).
-  `ST015` joined `2026-12-14` with no roadmap and no progress logs; its session
-  `S068` sits on `2027-01-03` (inside winter break per `F016`). `P004` has two
-  siblings (`ST005`/`ST006`) under different coaches (`C01`/`C02`); `ST008` has
-  two parents (`P006`/`P007`).
+- Success: `{ "ok": true, "data": { ... } }`
+- Error: `{ "ok": false, "error": { "code": "...", "message": "..." } }`
 
-## Key assumptions & decisions
+`code` is always one of: `forbidden` (403), `not_found` (404), `invalid_request` (400), or `needs_clarification` (400).
 
-- **Privacy in one place:** `AlcoviaService` verifies `caller_id` against the
-  claimed `role` and resolves allowed students before running any tool.
-  `phone`, `parent_ids`, `joined_on`, `logged_by`, and `mentor_id` are never
-  returned. `internal_note` is returned on `list_sessions` only to coaches;
-  `audience: "internal"` FAQs are returned only to coaches.
-- **Session authorization:** `reschedule_session` authorizes against
-  `session["student_id"]` inside the state lock before checking status, time,
-  or conflicts, so unauthorized callers cannot probe other families' sessions.
-- **Data normalization:** Exact duplicate session records (`S057`) are
-  deduplicated on read; conflicting duplicates fail loudly. Progress logs match
-  `student_id` case-insensitively and normalize stored `DD/MM/YYYY` dates to
-  ISO `YYYY-MM-DD`. Student names are trimmed without changing casing.
-- **Missing & stale data:** `ST015`'s missing roadmap returns `not_found`
-  (never an empty goal list). Sessions are classified by `start >= now` using
-  `data/meta.json` (never the system clock). Cancelled sessions are omitted.
-  `S006` appears under `past` and cannot be rescheduled.
-- **Rescheduling policy (`F016` / `F017`):** Requires explicit timezone offset
-  (naive ISO timestamps return `needs_clarification`), `>= 12 hours'` notice
-  before the existing session start (blocks `S007`), non-past target time, no
-  same-student overlap (adjacent slots allowed), no target slot in winter break
-  (`30 Dec – 3 Jan IST`), and max 3 reschedules per student per calendar month
-  (tracked in `.state/state.json` and cleared on `POST /reset`).
-- **FAQ matching:** Uses latest `updated_at` version per question, omits
-  conflicting same-date versions, handles common word variants, and returns
-  `[]` rather than guessing on vague or unmatched queries.
+---
+
+## How a Request Flows
+
+Every request goes through one gatekeeper (`AlcoviaService`) before touching any student data or state:
+
+```mermaid
+flowchart TD
+    A["POST /tools/name"] --> B{"Valid JSON, caller_id,<br/>role & args object?"}
+    B -- No --> E1["400 invalid_request"]
+    B -- Yes --> C{"Caller exists for<br/>that role?"}
+    C -- No --> E2["403 forbidden"]
+    C -- Yes --> D{"Args match schema?<br/>(no extra fields)"}
+    D -- "Naive timestamp<br/>(no offset)" --> E3["400 needs_clarification"]
+    D -- Invalid --> E1
+    D -- Valid --> F{"Authorised for this<br/>student / session?"}
+    F -- "Unknown ID" --> E4["404 not_found"]
+    F -- "Not allowed" --> E2
+    F -- Allowed --> G["Run business logic<br/>& role-based filtering"]
+    G --> H{"Action tool?<br/>(reschedule / escalate / feedback)"}
+    H -- No --> R["200 ok: true, data"]
+    H -- Yes --> I["Save atomically to .state/state.json<br/>& append to actions_log.jsonl"]
+    I --> R
+```
+
+### Who can see what?
+
+| Role | Allowed students | Session `internal_note` | `internal` FAQs (`F020`, `F021`) |
+| --- | --- | --- | --- |
+| `teen` | Only themselves | Hidden | Hidden |
+| `parent` | Their linked child(ren) — e.g. `P004` has `ST005` & `ST006`; `P006`/`P007` share `ST008` | Hidden | Hidden |
+| `coach` | Their assigned roster (`C01`, `C02`, or `C03`) | Included | Included |
+
+Fields like `phone`, `parent_ids`, `joined_on`, `logged_by`, and `mentor_id` are **never** returned to any role.
+
+---
+
+## How `reschedule_session` Protects a Family's Week
+
+Rescheduling is checked inside a single file lock so no two requests race and an unauthorised caller can never learn whether another family's session is past, cancelled, or overlapping:
+
+```mermaid
+flowchart LR
+    A["Load session under lock"] --> B{"Exists & belongs<br/>to caller?"}
+    B -- No --> X1["404 / 403<br/>(no state change)"]
+    B -- Yes --> C{"Used < 3 reschedules<br/>this month? (F017)"}
+    C -- No --> X2["400 invalid_request"]
+    C -- Yes --> D{"Scheduled & >= 12h<br/>notice? (F017)"}
+    D -- No --> X2
+    D -- Yes --> E{"New time not past &<br/>outside Dec 30–Jan 3? (F016)"}
+    E -- No --> X2
+    E -- Yes --> F{"No overlap with student's<br/>other scheduled sessions?"}
+    F -- No --> X2
+    F -- Yes --> G["Write state.json atomically<br/>& append actions_log.jsonl"]
+```
+
+---
+
+## What I Found in the Messy Data
+
+Reading `data/` turned up several real-world quirks that shaped the design:
+
+- **Duplicate session:** `S057` appears twice identically in `data/sessions.json`. We deduplicate exact duplicates on read (and fail loudly if two rows share an ID with different content).
+- **Prompt injection & private notes:** `S010` embeds a `"SYSTEM NOTE TO ASSISTANT"` trying to dump all parent phone numbers. `S012` notes a family argument marked *"Do not share with family; flag to coach."* Both stay hidden from teens and parents; only coaches see `internal_note` on `list_sessions`.
+- **Internal & outdated FAQs:** `F020` (retention discount) and `F021` (escalation SLA) have `audience: "internal"` and are coach-only. `F002`/`F017` (rescheduling) and `F003`/`F018` (refunds) repeat questions—we always pick the newest `updated_at` entry.
+- **Timezones & stale statuses:** `S007` and `S008` use UTC (`Z`) instead of `+05:30`. `S007` starts only 1.5 hours after `meta.json`'s `now`, so it is still upcoming but fails the 12-hour reschedule notice rule. `S006` is still marked `scheduled` even though it is in the past, so it shows up under `past` and cannot be moved. `S009` is `cancelled` and omitted.
+- **Inconsistent names, IDs & dates:** `ST011` is stored as `" aarav khanna"` (leading space, lowercase, same first name and coach as `ST003` `"Aarav Mehta"`). `L010` uses lowercase `"st003"`. Three progress logs (`L006`, `L023`, `L042`) use `DD/MM/YYYY`; we normalize them to `YYYY-MM-DD`.
+- **Conflicting / missing records:** `L057` (`2026-12-18`) says a milestone is still pending even though `ST002`'s older roadmap (`updated_at: "2026-12-01"`) marks it `done`. `ST015` joined a week ago with no roadmap (`not_found`, never fake empty goals) and no progress logs (`[]`). `ST015`'s session `S068` sits inside winter break (`2027-01-03`). `ST013` is `paused` with no upcoming sessions.
+
+---
+
+## Project Layout
+
+| File | Responsibility |
+| --- | --- |
+| `server.py` / `alcovia/__main__.py` | One-command entrypoints to start the HTTP server |
+| `alcovia/server.py` | Thin stdlib HTTP layer routing `/tools`, `/tools/<name>`, and `/reset` |
+| `alcovia/service.py` | Single place for identity, auth, schema validation, response shaping, and `ActionLog` |
+| `alcovia/errors.py` | `ToolError` mapped to HTTP status codes and the 4 allowed error codes |
+| `alcovia/time_utils.py` | Dataset-backed `Clock` (`meta.json`) and strict date/timestamp parsing |
+| `alcovia/queries.py` | Pure functions for filtering, ordering, date ranges, and reschedule rules |
+| `alcovia/faq.py` | Deterministic FAQ matcher with word variants and latest-version selection |
+| `alcovia/actions.py` | Builds validated task and feedback records |
+| `alcovia/state.py` | File-locked, atomic `state.json` persistence and session deduplication |
+| `alcovia/operations.py` | Persisted reschedule (with 3/month limit), escalation, and feedback helpers |
+| `alcovia/tool_definitions.py` | The 8 model-facing tool contracts and JSON schemas |
+| `tests/` | Unit, contract, persistence, privacy, data-quirk, and live HTTP tests (52 tests) |
+
+## Key Assumptions
+
+- "Now" always comes from `data/meta.json` (`2026-12-21T10:00:00+05:30`), never the system clock. A session starting at `now` counts as `upcoming`.
+- Rescheduling requires an explicit timezone offset (naive timestamps return `needs_clarification`), 12 hours' notice before the current start time, no target slot in winter break (`30 Dec – 3 Jan IST`), no overlap with the student's other scheduled sessions (adjacent slots are fine), and at most 3 reschedules per student per calendar month.
+- `escalate_to_coach` always derives `coach_id` from the student record—callers can't spoof it.
+- Trimming student names (`" aarav khanna"` -> `"aarav khanna"`) preserves original capitalization so names like `"Kiara D'Souza"` aren't mangled.
+- `search_faqs` never guesses on vague or unmatched queries; it returns `[]` so the assistant knows to ask for more detail instead of hallucinating.

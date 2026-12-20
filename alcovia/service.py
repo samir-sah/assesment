@@ -68,6 +68,9 @@ def _load_json(path: Path) -> Any:
 
 
 def _public_student(student: dict) -> dict:
+    # Strip stray whitespace (ST011 is stored as " aarav khanna") without altering
+    # casing so mixed-case names like "Kiara D'Souza" stay intact. Also omit private
+    # fields like phone, parent_ids, and joined_on.
     raw_name = student.get("name")
     name = raw_name.strip() if isinstance(raw_name, str) else raw_name
     return {
@@ -80,6 +83,8 @@ def _public_student(student: dict) -> dict:
 
 
 def _public_session(session: dict, *, include_internal: bool = False) -> dict:
+    # Families only ever get the family-safe summary (empty string -> null).
+    # internal_note (e.g. S012 family conflict, S010 prompt injection) is coach-only.
     summary = session.get("summary_for_family")
     result = {
         "session_id": session["session_id"],
@@ -98,6 +103,8 @@ def _public_session(session: dict, *, include_internal: bool = False) -> dict:
 
 
 def _public_progress(entry: dict) -> dict:
+    # Normalize lowercase student IDs (L010 has "st003") and DD/MM/YYYY dates
+    # (L006, L023, L042), and omit the internal logged_by field.
     student_id = entry["student_id"].strip().upper()
     day = parse_date(entry["date"], stored=True).isoformat()
     return {
@@ -173,6 +180,8 @@ class AlcoviaService:
         if not isinstance(args, dict):
             raise ToolError("invalid_request", "args must be a JSON object.")
 
+        # Check who is calling first so unauthorised callers fail before we even
+        # validate or look up target student/session records.
         allowed_ids = self._allowed_student_ids(caller_id, role)
         self._validate_args(tool_name, args)
         data = self._handlers[tool_name](caller_id, role, allowed_ids, args)
@@ -237,6 +246,7 @@ class AlcoviaService:
                             "invalid_request", f"{key} must be a valid YYYY-MM-DD date."
                         ) from exc
                 if tool_name == "reschedule_session" and key == "new_datetime":
+                    # Ask for clarification instead of guessing IST vs UTC on a naive timestamp.
                     if _NAIVE_TIMESTAMP.fullmatch(value):
                         raise ToolError(
                             "needs_clarification",
@@ -370,6 +380,8 @@ class AlcoviaService:
             index = matches[0]
             target = sessions[index]
             student_id = target.get("student_id")
+            # Authorise inside the lock before inspecting status, time, or overlaps so
+            # another family can't infer anything about a session they don't own.
             if student_id not in allowed_ids:
                 raise ToolError(
                     "forbidden", "You are not authorised to reschedule this session."
@@ -404,6 +416,7 @@ class AlcoviaService:
             )
             return updated
 
+        # Append to actions_log.jsonl only after state.json has been committed safely.
         updated = self.store.update(change)
         self.action_log.append(
             {

@@ -7,6 +7,7 @@ from .time_utils import Clock
 
 
 def reschedule(store: StateStore, session_id: str, new_datetime: str, clock: Clock) -> dict:
+    """Move a session and record the move against the student's monthly cap (FAQ F017)."""
     month = clock.today.strftime("%Y-%m")
 
     def change(state: dict) -> dict:
@@ -18,6 +19,7 @@ def reschedule(store: StateStore, session_id: str, new_datetime: str, clock: Clo
         target = sessions[index]
         student_id = target.get("student_id")
         reschedules = state.setdefault("reschedules", [])
+        # Count moves made in the current dataset month before touching the session.
         used = sum(
             1
             for entry in reschedules

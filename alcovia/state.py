@@ -14,7 +14,7 @@ T = TypeVar("T")
 
 
 def deduplicate_sessions(sessions: list[dict]) -> list[dict]:
-    """Remove exact duplicate session records while rejecting conflicting IDs."""
+    """Collapse exact duplicate rows (like S057 in the seed) and reject conflicting IDs."""
     seen: dict[str, dict] = {}
     unique: list[dict] = []
     for session in sessions:
@@ -42,6 +42,7 @@ class StateStore:
 
     @contextmanager
     def _lock(self):
+        # POSIX advisory lock so concurrent requests/threads never clobber each other's writes.
         with (self.directory / "state.lock").open("a") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
@@ -50,6 +51,8 @@ class StateStore:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def _original(self) -> dict:
+        # Leave the seed rows untouched here so reset matches data/sessions.json verbatim;
+        # the service layer handles collapsing exact duplicates like S057 on read.
         sessions = json.loads(self.session_seed.read_text(encoding="utf-8"))
         return {"sessions": sessions, "tasks": [], "feedback": [], "reschedules": []}
 
@@ -57,12 +60,15 @@ class StateStore:
         if not self.path.exists():
             return self._original()
         state = json.loads(self.path.read_text(encoding="utf-8"))
+        # Backfill newer keys if loading an older state.json file.
         state.setdefault("tasks", [])
         state.setdefault("feedback", [])
         state.setdefault("reschedules", [])
         return state
 
     def _write(self, state: dict) -> None:
+        # Write to a temp file in the same directory, fsync, then atomically replace state.json.
+        # If JSON serialization or writing fails, the previous state.json stays untouched.
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
